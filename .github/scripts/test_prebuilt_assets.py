@@ -1,6 +1,8 @@
 import argparse
+import hashlib
 import importlib.util
 import json
+import os
 import pathlib
 import re
 import tarfile
@@ -12,6 +14,15 @@ import zipfile
 spec = importlib.util.spec_from_file_location("prebuilt_assets", pathlib.Path(__file__).with_name("prebuilt-assets.py"))
 assets = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(assets)
+
+
+def read_members(archive):
+    """Return {name: bytes} for every regular file in a zip or tar.gz archive."""
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as value:
+            return {info.filename: value.read(info.filename) for info in value.infolist() if not info.is_dir()}
+    with tarfile.open(archive, "r:gz") as value:
+        return {member.name: value.extractfile(member).read() for member in value.getmembers() if member.isfile()}
 
 
 class PrebuiltAssetsTests(unittest.TestCase):
@@ -184,6 +195,137 @@ class PrebuiltAssetsTests(unittest.TestCase):
         with mock.patch.object(assets, "command", return_value=json.dumps({"object": {"type": "commit", "sha": "b" * 40}})):
             with self.assertRaises(ValueError):
                 assets.check_tag_source(self.args.repository, self.tag, self.args.source_ref)
+
+
+class RuntimeAssetTests(unittest.TestCase):
+    """Sidecar files declared under `[package.metadata.rpi] assets`."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = pathlib.Path(self.temporary.name)
+        self.package_dir = self.root / "rpi-cursor"
+        (self.package_dir / "runtime").mkdir(parents=True)
+        self.library = self.root / "librpi_cursor.so"
+        self.library.write_bytes(b"native library")
+        self.worker = b"export const ready = true;\n"
+        (self.package_dir / "runtime/main.mjs").write_bytes(self.worker)
+
+    def package(self, declared, name="rpi-cursor"):
+        metadata = {} if declared is None else {"rpi": {"assets": declared}}
+        return {"name": name, "manifest_path": str(self.package_dir / "Cargo.toml"), "metadata": metadata}
+
+    def load(self, declared):
+        return assets.load_declared_assets(self.package(declared), self.library.name)
+
+    def test_legacy_archive_without_declared_assets_is_unchanged(self):
+        zip_path = self.root / "legacy.zip"
+        tar_path = self.root / "legacy.tar.gz"
+        assets.archive_library(self.library, zip_path)
+        assets.archive_library(self.library, tar_path)
+        with zipfile.ZipFile(zip_path) as packaged:
+            self.assertEqual(packaged.namelist(), [self.library.name])
+        with tarfile.open(tar_path) as packaged:
+            self.assertEqual(packaged.getnames(), [self.library.name])
+
+    def test_packages_without_declared_assets_load_no_sidecars(self):
+        self.assertIsNone(self.load(None))
+        self.assertIsNone(self.load([]))
+
+    def test_declared_assets_are_archived_beside_the_library_with_an_index(self):
+        declared = self.load(["runtime/main.mjs"])
+        expected_index = {
+            "schema_version": 1,
+            "assets": [{"path": "runtime/main.mjs", "size": len(self.worker), "sha256": hashlib.sha256(self.worker).hexdigest()}],
+        }
+        for name in ("pkg.zip", "pkg.tar.gz"):
+            with self.subTest(archive=name):
+                destination = self.root / name
+                assets.archive_library(self.library, destination, declared)
+                assets.verify_archive(destination, self.library, declared)
+                members = read_members(destination)
+                self.assertEqual(set(members), {self.library.name, "runtime/main.mjs", "runtime-assets.json"})
+                self.assertEqual(members["runtime/main.mjs"], self.worker)
+                self.assertEqual(json.loads(members["runtime-assets.json"]), expected_index)
+
+    def test_archives_with_declared_assets_are_byte_for_byte_reproducible(self):
+        declared = self.load(["runtime/main.mjs"])
+        for suffix in (".zip", ".tar.gz"):
+            with self.subTest(archive=suffix):
+                first = self.root / f"first{suffix}"
+                second = self.root / f"second{suffix}"
+                assets.archive_library(self.library, first, declared)
+                assets.archive_library(self.library, second, declared)
+                self.assertEqual(first.read_bytes(), second.read_bytes())
+
+    def test_unsafe_or_inconsistent_declarations_are_rejected_before_archiving(self):
+        cases = [
+            "/etc/passwd",
+            "../outside.mjs",
+            "runtime\\main.mjs",
+            "C:main.mjs",
+            ".env",
+            "./runtime/main.mjs",
+            "runtime/",
+            "runtime/node_modules/dep.mjs",
+            "Runtime/node_modules/dep.mjs",
+            "native/helper.so",
+            "native/helper.DLL",
+            "runtime-assets.json",
+            "x" * 513,
+            ["runtime/main.mjs", "Runtime/Main.mjs"],
+            ["runtime", "runtime/main.mjs"],
+        ]
+        for declared in cases:
+            with self.subTest(declared=declared):
+                with self.assertRaises(ValueError):
+                    self.load(declared if isinstance(declared, list) else [declared])
+
+    def test_missing_linked_and_oversized_sidecars_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "missing"):
+            self.load(["runtime/absent.mjs"])
+        os.symlink(self.package_dir / "runtime/main.mjs", self.package_dir / "runtime/link.mjs")
+        with self.assertRaisesRegex(ValueError, "not a regular file"):
+            self.load(["runtime/link.mjs"])
+        os.symlink(self.package_dir / "runtime", self.package_dir / "linked")
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            self.load(["linked/main.mjs"])
+        with mock.patch.object(assets, "MAX_ASSET_BYTES", 4):
+            with self.assertRaisesRegex(ValueError, "too large"):
+                self.load(["runtime/main.mjs"])
+
+    def test_too_many_sidecars_are_rejected(self):
+        for index in range(127):
+            (self.package_dir / f"runtime/f{index}.mjs").write_bytes(b"x")
+        with self.assertRaisesRegex(ValueError, "declares 127 assets"):
+            self.load([f"runtime/f{index}.mjs" for index in range(127)])
+
+    def test_assets_must_be_a_list_of_relative_paths(self):
+        for declared in ("runtime/main.mjs", [1], {"path": "runtime/main.mjs"}):
+            with self.subTest(declared=declared):
+                with self.assertRaises(ValueError):
+                    self.load(declared)
+
+    def test_expanded_archive_size_is_bounded(self):
+        declared = self.load(["runtime/main.mjs"])
+        with mock.patch.object(assets, "MAX_ARCHIVE_BYTES", 40):
+            with self.assertRaisesRegex(ValueError, "exceeds size limit"):
+                assets.archive_library(self.library, self.root / "big.zip", declared)
+
+    def test_read_back_verification_rejects_a_mismatched_declaration(self):
+        declared = self.load(["runtime/main.mjs"])
+        destination = self.root / "pkg.zip"
+        assets.archive_library(self.library, destination, declared)
+        tampered = [dict(declared[0], sha256="0" * 64)]
+        with self.assertRaises(ValueError):
+            assets.verify_archive(destination, self.library, tampered)
+
+    def test_limits_mirror_the_host_installer(self):
+        self.assertEqual(assets.MAX_ENTRIES, 128)
+        self.assertEqual(assets.MAX_ASSET_BYTES, 128 * 1024 * 1024)
+        self.assertEqual(assets.MAX_ARCHIVE_BYTES, 256 * 1024 * 1024)
+        self.assertEqual(assets.MAX_ASSET_PATH, 512)
+        self.assertEqual(assets.RUNTIME_ASSETS_FILE, "runtime-assets.json")
 
 
 if __name__ == "__main__":
