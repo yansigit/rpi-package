@@ -263,7 +263,8 @@ determine which packages need a release.
 
 When package releases are available, CI builds Windows x64, Linux x64/ARM64 and
 macOS Intel/Apple Silicon assets. The matching package Releases receive native
-libraries and a versioned `rpi-extension.json` manifest. A separate bundle Release
+libraries, any runtime assets a package declares, and a versioned
+`rpi-extension.json` manifest. A separate bundle Release
 contains all workspace extensions, the installer and the standalone ACP bridge.
 The full workspace build does not mean every extension gets a new version.
 

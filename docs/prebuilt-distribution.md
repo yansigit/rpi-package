@@ -74,8 +74,11 @@ packages in this repository do not all share one version.
    minimum version requirement. The host's existing entrypoint validation must
    also check ABI and API struct size when loading the extension.
 5. Download the selected archive, check its byte length and SHA-256, and
-   extract only the declared library. Check the extracted library's SHA-256,
-   then install it using the host's normal transactional extension installer.
+   extract the declared library. If the archive contains `runtime-assets.json`,
+   also extract the sidecar files it lists and check each file's size and
+   SHA-256 against the index (see [Runtime assets](#runtime-assets)). Check the
+   library's SHA-256, then install all files together using the host's normal
+   transactional extension installer.
 
 The distribution is source-agnostic once discovered: multiple packages can
 resolve to the same repository, and third-party repositories can implement the
@@ -103,9 +106,10 @@ Release tag: rpi-goal-v0.1.7
   rpi-goal-0.1.7-aarch64-apple-darwin.tar.gz
 ```
 
-Each package archive is flat and contains only that extension's library. Cargo
-library target names determine file names, including `lib` on Unix; consumers
-must read `library.path` rather than derive it from the package name.
+Each package archive is flat. It contains that extension's library and, when the
+package declares runtime assets, the `runtime-assets.json` index and the declared
+files. Cargo library target names determine file names, including `lib` on Unix;
+consumers must read `library.path` rather than derive it from the package name.
 
 Example manifest showing one target (real releases include all five):
 
@@ -135,6 +139,62 @@ Example manifest showing one target (real releases include all five):
 
 The machine-readable contract is [rpi-extension.schema.json](rpi-extension.schema.json).
 Unknown fields may be ignored; unknown schema versions must be rejected.
+
+## Runtime assets
+
+A package may ship plain files beside its library, such as the JavaScript worker
+of a provider that runs in Node. Declare them in the package's `Cargo.toml`.
+Paths are relative to the package directory:
+
+```toml
+[package.metadata.rpi]
+assets = ["runtime/main.mjs", "runtime/lib/util.mjs"]
+```
+
+The release build copies each declared file into the archive beside the library
+and adds a `runtime-assets.json` index at the archive root:
+
+```json
+{
+  "schema_version": 1,
+  "assets": [
+    { "path": "runtime/main.mjs", "size": 2411, "sha256": "<64 lowercase hexadecimal characters>" }
+  ]
+}
+```
+
+The release build applies these rules and reads the archive back before
+publishing, so an invalid declaration fails the release rather than the install.
+Hosts apply the same rules. An archive without `runtime-assets.json` is the
+single-library layout described above, with no change.
+
+- Paths are relative and use `/`. Each component is non-empty, uses only ASCII
+  letters, digits, `-`, `_` and `.`, and does not start with `.`. Absolute paths,
+  `..`, `.` and hidden files are rejected. A path is at most 512 bytes.
+- No component may be `node_modules`, in any letter case. Dependencies are
+  installed at runtime, not vendored. No component may carry a native library
+  extension (`.so`, `.dylib`, `.dll` or `.pyd`).
+- Paths may not repeat, differ only by case, or nest one under another. They may
+  not name the library or `runtime-assets.json`.
+- Every declared file must be a regular file in the archive, with the declared
+  size and SHA-256. Symbolic links are rejected, and so is any other file in the
+  archive that the index does not declare, including a `node_modules` directory.
+- Limits: at most 128 archive entries in total, which leaves room for 126 sidecars
+  beside the library and index; 128 MiB per file; 256 MiB expanded in total; and an
+  index of at most 256 KiB.
+
+The host installs the sidecars beside the library in the extension store and
+records them with the package. An upgrade replaces them, and uninstall removes
+them together with the directories they empty. Sidecar files are never loaded as
+extensions. The host verifies the whole archive in memory before it touches the
+store, and it activates every file in one transaction, so a failed install leaves
+the previous version intact.
+
+Compatibility: an `rpi` build without runtime-asset support reads these archives
+as before. It installs only the library, ignores the index and the sidecars, and
+does not reject the archive. Such a host registers the package without its
+sidecars, as it would without them. Upgrade hosts before publishing a package
+that declares runtime assets.
 
 ## Bundles and build provenance
 
