@@ -59,9 +59,16 @@ def validate_asset_path(value):
     if not value or len(value.encode("utf-8")) > MAX_ASSET_PATH:
         raise ValueError(invalid)
     for component in value.split("/"):
+        # Windows maps these stems to devices even with an extension, and drops trailing dots.
+        stem = component.split(".")[0].upper()
+        device = stem in ("CON", "PRN", "AUX", "NUL") or (
+            len(stem) == 4 and stem[:3] in ("COM", "LPT") and stem[3] in "0123456789"
+        )
         if (
             not component
             or component.startswith(".")
+            or component.endswith(".")
+            or device
             or not all(character.isascii() and (character.isalnum() or character in "-_.") for character in component)
         ):
             raise ValueError(invalid)

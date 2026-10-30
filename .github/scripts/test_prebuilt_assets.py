@@ -281,6 +281,15 @@ class RuntimeAssetTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.load(declared if isinstance(declared, list) else [declared])
 
+    def test_windows_device_names_and_trailing_dots_are_rejected_by_the_path_rule(self):
+        for path in ["runtime/CON.mjs", "runtime/nul", "runtime/com1.txt", "runtime/main.mjs.", "runtime//main.mjs"]:
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(ValueError, "invalid asset path"):
+                    assets.validate_asset_path(path)
+        for path in ["runtime/CONSOLE.mjs", "runtime/com10.mjs", "runtime/main.mjs"]:
+            with self.subTest(path=path):
+                assets.validate_asset_path(path)
+
     def test_missing_linked_and_oversized_sidecars_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "missing"):
             self.load(["runtime/absent.mjs"])
