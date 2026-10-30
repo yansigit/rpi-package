@@ -171,6 +171,8 @@ single-library layout described above, with no change.
 - Paths are relative and use `/`. Each component is non-empty, uses only ASCII
   letters, digits, `-`, `_` and `.`, and does not start with `.`. Absolute paths,
   `..`, `.` and hidden files are rejected. A path is at most 512 bytes.
+- No component may end in a dot, or be a Windows device name (`CON`, `PRN`, `AUX`,
+  `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9`, with or without an extension).
 - No component may be `node_modules`, in any letter case. Dependencies are
   installed at runtime, not vendored. No component may carry a native library
   extension (`.so`, `.dylib`, `.dll` or `.pyd`).
